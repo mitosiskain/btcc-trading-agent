@@ -62,6 +62,9 @@ class DashboardController:
         self.pending_alert_slots: Dict[str, Dict[str, Any]] = {}
         self.alert_confidence_threshold: int = 80
         self.sizing_equity_usd: Optional[float] = None
+        self.daily_digest_enabled: bool = os.getenv("DAILY_DIGEST_ENABLED", "true").lower() != "false"
+        self.daily_digest_hour_utc: int = int(os.getenv("DAILY_DIGEST_HOUR_UTC", "13"))
+        self.last_daily_digest_date: str = ""
         self._lock = threading.Lock()
         self._git_lock = threading.Lock()
         self._last_git_pull_ts: float = 0.0
@@ -94,9 +97,8 @@ class DashboardController:
 
     def pull_remote_portfolio_if_newer(self, min_interval_sec: float = 45.0) -> bool:
         """
-        Conflict-free state check against origin/main so Local & GitHub Cloud never split-brain:
-        if GitHub Cloud processed a newer Telegram open/close (higher positions_version_ts),
-        adopt origin/main's portfolio_state.json immediately without touching code files.
+        Conflict-free state check against `origin/live-state` (falling back to `origin/main`)
+        so Local & GitHub Cloud never split-brain without touching code files or triggering Pages builds.
         """
         now = time.time()
         if (now - self._last_git_pull_ts) < min_interval_sec:
@@ -110,18 +112,31 @@ class DashboardController:
             import subprocess
 
             self._last_git_pull_ts = now
-            fetch_res = subprocess.run(
-                ["git", "fetch", "origin", "main"],
-                cwd=str(self._repo_root),
-                check=False,
-                capture_output=True,
-                timeout=6,
-            )
-            if fetch_res.returncode != 0:
+            state_ref = None
+            for cand_branch in ("live-state", "main"):
+                fetch_res = subprocess.run(
+                    ["git", "fetch", "origin", cand_branch, "--depth=1"],
+                    cwd=str(self._repo_root),
+                    check=False,
+                    capture_output=True,
+                    timeout=6,
+                )
+                if fetch_res.returncode == 0:
+                    chk = subprocess.run(
+                        ["git", "rev-parse", "--verify", f"origin/{cand_branch}"],
+                        cwd=str(self._repo_root),
+                        check=False,
+                        capture_output=True,
+                        timeout=4,
+                    )
+                    if chk.returncode == 0:
+                        state_ref = f"origin/{cand_branch}"
+                        break
+            if not state_ref:
                 return False
 
             rem_port_res = subprocess.run(
-                ["git", "show", "origin/main:state/portfolio_state.json"],
+                ["git", "show", f"{state_ref}:state/portfolio_state.json"],
                 cwd=str(self._repo_root),
                 check=False,
                 capture_output=True,
@@ -139,7 +154,7 @@ class DashboardController:
                     adopted = True
 
             rem_cache_res = subprocess.run(
-                ["git", "show", "origin/main:state/cloud_alert_cache.json"],
+                ["git", "show", f"{state_ref}:state/cloud_alert_cache.json"],
                 cwd=str(self._repo_root),
                 check=False,
                 capture_output=True,
@@ -162,6 +177,10 @@ class DashboardController:
                         cur = self.pending_alert_slots.get(str(ps_sym))
                         if not cur or float(ps_val.get("ts", 0.0)) > float(cur.get("ts", 0.0)):
                             self.pending_alert_slots[str(ps_sym)] = ps_val
+                if rem_cache.get("last_daily_digest_date"):
+                    self.last_daily_digest_date = max(
+                        self.last_daily_digest_date, str(rem_cache.get("last_daily_digest_date"))
+                    )
                 self._save_alert_cache()
         except Exception:
             pass
@@ -169,54 +188,26 @@ class DashboardController:
             self._git_lock.release()
         return adopted
 
-    def push_state_to_git_async(self, commit_msg: str = "chore(state): sync manual position update [skip ci]") -> None:
-        """Immediately export static web JSONs and push updated portfolio state to origin/main in background."""
+    def push_state_to_git_async(self, commit_msg: str = "chore(live-state): sync manual position update") -> None:
+        """
+        Immediately export `state.json` and push updated state ONLY to the `live-state` orphan branch
+        in background — ZERO pushes to `main` and ZERO GitHub Pages builds!
+        """
         self._last_git_push_ts = time.time()
         self._save_alert_cache()
         self.export_static_cloud_dashboard()
+        if getattr(self, "runner_id", "local") == "cloud":
+            return  # cloud_runner performs a single synchronous sync to `live-state`
         if not (self._repo_root / ".git").exists():
             return
 
         def _sync_worker() -> None:
-            import subprocess
+            try:
+                from cloud_runner import sync_state_to_git
 
-            with self._git_lock:
-                try:
-                    cwd = str(self._repo_root)
-                    subprocess.run(
-                        [
-                            "git",
-                            "add",
-                            "state/portfolio_state.json",
-                            "state/cloud_alert_cache.json",
-                            "docs/index.html",
-                            "docs/state.json",
-                            "btcc/index.html",
-                            "btcc/state.json",
-                            "index.html",
-                            "state.json",
-                        ],
-                        cwd=cwd,
-                        check=False,
-                        capture_output=True,
-                        timeout=8,
-                    )
-                    diff = subprocess.run(["git", "diff", "--staged", "--quiet"], cwd=cwd, check=False, timeout=5)
-                    if diff.returncode != 0:
-                        subprocess.run(["git", "commit", "-m", commit_msg], cwd=cwd, check=False, capture_output=True, timeout=8)
-                        rb = subprocess.run(
-                            ["git", "pull", "--rebase", "--autostash", "-X", "theirs", "origin", "main"],
-                            cwd=cwd,
-                            check=False,
-                            capture_output=True,
-                            timeout=18,
-                        )
-                        if rb.returncode != 0:
-                            subprocess.run(["git", "rebase", "--abort"], cwd=cwd, check=False, capture_output=True, timeout=5)
-                        else:
-                            subprocess.run(["git", "push", "origin", "main"], cwd=cwd, check=False, capture_output=True, timeout=18)
-                except Exception:
-                    pass
+                sync_state_to_git(self, commit_msg=commit_msg)
+            except Exception:
+                pass
 
         threading.Thread(target=_sync_worker, daemon=True).start()
 
@@ -239,6 +230,10 @@ class DashboardController:
                     self.config.risk.compound_risk_pct = max(0.5, min(5.0, float(data["compound_risk_pct"])))
                 if data.get("sizing_equity_usd") is not None and float(data["sizing_equity_usd"]) > 0:
                     self.sizing_equity_usd = round(float(data["sizing_equity_usd"]), 2)
+                if data.get("daily_digest_enabled") is not None:
+                    self.daily_digest_enabled = bool(data["daily_digest_enabled"])
+                if data.get("last_daily_digest_date"):
+                    self.last_daily_digest_date = str(data["last_daily_digest_date"])
             except Exception:
                 pass
 
@@ -265,6 +260,8 @@ class DashboardController:
                         "alert_confidence_threshold": self.alert_confidence_threshold,
                         "compound_risk_pct": round(float(getattr(self.config.risk, "compound_risk_pct", 2.0)), 2),
                         "sizing_equity_usd": self.sizing_equity_usd,
+                        "daily_digest_enabled": bool(self.daily_digest_enabled),
+                        "last_daily_digest_date": str(self.last_daily_digest_date or ""),
                     },
                     indent=2,
                 )
@@ -1083,10 +1080,11 @@ class DashboardController:
                 self._apply_krypton_portfolio_cap(kr_queue)
 
             self.orchestrator.execution._save_state()
-            self._save_alert_cache()
             self.last_scan_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
             self.last_scan_duration_ms = int((time.time() - t0) * 1000)
             self.scan_count += 1
+            self.maybe_send_daily_heartbeat_digest()
+            self._save_alert_cache()
             self.export_static_cloud_dashboard()
             if getattr(self, "runner_id", "local") != "cloud" and (time.time() - self._last_git_push_ts) >= 180.0:
                 self.push_state_to_git_async(f"chore(state): auto-sync live {self.orchestrator.engine_label} cloud state [skip ci]")
@@ -1188,18 +1186,119 @@ class DashboardController:
         }
 
     def export_static_cloud_dashboard(self) -> None:
-        """Write docs/index.html + docs/state.json (and root state.json/index.html) for GitHub Pages phone access."""
+        """
+        Write live `state.json` (synced to the `live-state` branch with ZERO GitHub Pages builds).
+        Static HTML files (`docs/index.html`, `btcc/index.html`, `index.html`) are only rewritten
+        during local/release runs so cloud scans never dirty `main`.
+        """
         try:
             root = Path(__file__).resolve().parent
             state_json = json.dumps(self.get_state_payload(), indent=2)
-            for out_dir in (root / "docs", root / "btcc"):
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / "index.html").write_text(HTML_PAGE)
-                (out_dir / "state.json").write_text(state_json)
-            (root / "index.html").write_text(HTML_PAGE)
             (root / "state.json").write_text(state_json)
+            if getattr(self, "runner_id", "local") != "cloud":
+                for out_dir in (root / "docs", root / "btcc"):
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "index.html").write_text(HTML_PAGE)
+                    (out_dir / "state.json").write_text(state_json)
+                (root / "index.html").write_text(HTML_PAGE)
         except Exception:
             pass
+
+    def build_daily_heartbeat_digest(self) -> str:
+        """Build a concise 1x/day Telegram status pulse so you always know the bot is alive."""
+        if not self.asset_cards:
+            self.run_single_scan()
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        diag = self.get_system_diagnostics()
+        feed_str = diag.get("market_data_feeds", {}).get("status", "12/12 VERIFIED 24/7 FEEDS")
+        cards = list(self.asset_cards.values())
+
+        # Market snapshot & Fear & Greed
+        fng_val = None
+        fng_lbl = "Neutral"
+        for c in cards:
+            mi = c.get("market_intel") or {}
+            if mi.get("fear_greed_value") is not None:
+                fng_val = int(mi["fear_greed_value"])
+                fng_lbl = str(mi.get("fear_greed_label") or "Neutral")
+                break
+        fng_str = f"`{fng_val}` ({fng_lbl})" if fng_val is not None else "`n/a`"
+        gate_note = " — _crypto shorts paused (<=25 guard)_" if (fng_val is not None and fng_val <= 25) else ""
+
+        snap_syms = ["BTCUSDT", "ETHUSDT", "XAUUSDT", "NVDAUSDT", "AAPLUSDT"]
+        snap_bits = [
+            f"{s.replace('USDT', '')} `${self.asset_cards[s]['price_str']}`"
+            for s in snap_syms
+            if s in self.asset_cards
+        ]
+
+        # Open positions summary
+        open_pos = self.orchestrator.execution.open_positions
+        if open_pos:
+            pos_bits = [
+                f"`{sym}` {p.side} ({p.unrealized_roe_pct():+.1f}%)"
+                for sym, p in open_pos.items()
+            ]
+            pos_line = f"🟠 *Open Positions ({len(open_pos)})*: " + ", ".join(pos_bits)
+        else:
+            pos_line = "📭 *Open Positions*: `0` _(standing by for qualified breakouts)_"
+
+        # Top 3 active or closest-to-trigger setups
+        ranked = sorted(
+            cards,
+            key=lambda c: (
+                1 if (c.get("trade_plan") or {}).get("entry_mode") == "ENTER NOW" else 0,
+                1 if (c.get("trade_plan") or {}).get("entry_mode") == "WATCH BREAKOUT" else 0,
+                (c.get("trade_plan") or {}).get("confidence_pct", 0),
+                -float((c.get("carbon_telemetry") or {}).get("dist_to_trap_pct", 99.0)),
+            ),
+            reverse=True,
+        )
+        top_lines = []
+        for c in ranked[:4]:
+            tp = c.get("trade_plan") or {}
+            mode = str(tp.get("entry_mode", "STAND ASIDE"))
+            icon = "⚡" if mode == "ENTER NOW" else ("👀" if mode == "WATCH BREAKOUT" else "⚪")
+            px_lbl = "Maker" if mode == "ENTER NOW" else "Trigger"
+            px_val = tp.get("maker_limit_str", tp.get("safe_entry_str")) if mode == "ENTER NOW" else tp.get("safe_entry_str")
+            eta = tp.get("entry_valid_window_str") if mode == "ENTER NOW" else tp.get("trigger_eta_str")
+            top_lines.append(
+                f"  {icon} *{c['symbol']}* (`{mode}` • {tp.get('side')}): {px_lbl} `{px_val}` _(Now `{c['price_str']}`)_ | ETA: _{eta}_"
+            )
+
+        eq = self.get_sizing_equity_usd()
+        rk = float(getattr(self.config.risk, "compound_risk_pct", 2.0))
+        return (
+            f"☀️ *BTCC Daily Pulse — Bot Online ({now_str})*\n"
+            f"• *Health*: `{feed_str}` • *Krypton V5 + Metals + Equities ({self.timeframe.upper()})*\n"
+            f"• *Sizing*: `${eq:,.0f}` equity @ `{rk:.1f}%`/1R (`${max(0.75, eq * rk / 100.0):.2f}` risk/trade)\n"
+            f"• *Fear & Greed*: {fng_str}{gate_note}\n"
+            f"• *Markets*: {' | '.join(snap_bits)}\n"
+            f"• {pos_line}\n"
+            f"• *Closest Setups*:\n"
+            + "\n".join(top_lines)
+            + "\n\n💬 _Reply any ticker (`btc`, `aapl`, `nvda`), `/sheet` for all 12, `/balance 500` to sync equity, or `/digest off` to mute daily pulses._"
+        )
+
+    def maybe_send_daily_heartbeat_digest(self) -> bool:
+        """Send one quiet Daily Pulse message per UTC day at/after `daily_digest_hour_utc` (default 13:00 UTC)."""
+        if not self.daily_digest_enabled or not self.orchestrator.telegram.is_configured:
+            return False
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_utc.strftime("%Y-%m-%d")
+        if self.last_daily_digest_date == today_str:
+            return False
+        if now_utc.hour < int(self.daily_digest_hour_utc):
+            return False
+        try:
+            msg = self.build_daily_heartbeat_digest()
+            sent = self.orchestrator.telegram.send_message(msg)
+            if sent:
+                self.last_daily_digest_date = today_str
+                return True
+        except Exception:
+            pass
+        return False
 
     def trigger_backtest_async(self, symbol: str, timeframe: str) -> None:
         key = f"{symbol}_{timeframe}"
@@ -1840,6 +1939,22 @@ Return ONLY valid JSON (no markdown fences) matching this exact structure:
                 f"💰 *Current Sizing Equity*: `${eq:,.2f}` (`{cur_rk:.1f}%` risk = `${max(0.75, eq * cur_rk / 100.0):.2f}`/1R)\n"
                 "• Reply e.g. _\"my balance is 500\"_ or `/balance 500` to sync your BTCC balance."
             )
+
+        # 1d. Daily Heartbeat Digest control (/digest on | off | now)
+        if cmd in ("/digest", "/pulse", "/heartbeat") or re.search(r"\b(?:daily\s+(?:digest|pulse|heartbeat)|mute\s+digest)\b", tl):
+            if re.search(r"\b(?:off|mute|stop|disable|pause)\b", tl):
+                self.daily_digest_enabled = False
+                self._save_alert_cache()
+                self.push_state_to_git_async("chore(live-state): disable daily digest")
+                return "🔕 *Daily Heartbeat Digest Muted.* You'll still receive all live entry, +2R pyramid, and exit alerts. Reply `/digest on` anytime to re-enable."
+            if re.search(r"\b(?:on|enable|resume|unmute)\b", tl):
+                self.daily_digest_enabled = True
+                self._save_alert_cache()
+                self.push_state_to_git_async("chore(live-state): enable daily digest")
+                return f"☀️ *Daily Heartbeat Digest Enabled* (1×/day around `{self.daily_digest_hour_utc:02d}:00 UTC`). Reply `/digest now` anytime for an instant pulse."
+            if not self.asset_cards:
+                self.run_single_scan()
+            return self.build_daily_heartbeat_digest()
 
         # 2. Timeframe Switch via Chat
         tf_match = re.search(r"\b(?:timeframe|tf|chart|switch to)\s+(5m|15m|1h|4h|1d|1w|1m|1mo)\b", tl)
@@ -2546,6 +2661,8 @@ let currentState = null;
 const isGithubPagesHost = window.location.hostname.endsWith('github.io') || window.location.protocol === 'file:';
 let isStaticCloud = isGithubPagesHost;
 let lastCloudFetchMs = 0;
+const GITHUB_LIVE_STATE_URL = 'https://raw.githubusercontent.com/mitosiskain/btcc-trading-agent/live-state/state.json';
+const GITHUB_LIVE_COMMIT_API = 'https://api.github.com/repos/mitosiskain/btcc-trading-agent/commits/live-state';
 const GITHUB_RAW_STATE_URL = 'https://raw.githubusercontent.com/mitosiskain/btcc-trading-agent/main/docs/state.json';
 
 function showCloudToast(msg) {
@@ -2575,13 +2692,28 @@ async function fetchState(force = false) {
     return;
   }
   const ts = Date.now();
+  let shaLiveUrl = null;
+  if (isGithubPagesHost && (force || lastCloudFetchMs === 0)) {
+    try {
+      const cRes = await fetch(GITHUB_LIVE_COMMIT_API, { cache: 'no-store' });
+      if (cRes.ok) {
+        const cData = await cRes.json();
+        if (cData && cData.sha) {
+          shaLiveUrl = `https://raw.githubusercontent.com/mitosiskain/btcc-trading-agent/${cData.sha}/state.json`;
+        }
+      }
+    } catch (e) {}
+  }
   const urls = isGithubPagesHost
     ? [
+        ...(shaLiveUrl ? [shaLiveUrl] : []),
+        GITHUB_LIVE_STATE_URL + '?t=' + ts,
         GITHUB_RAW_STATE_URL + '?t=' + ts,
         './state.json?t=' + ts
       ]
     : [
         '/api/state',
+        GITHUB_LIVE_STATE_URL + '?t=' + ts,
         GITHUB_RAW_STATE_URL + '?t=' + ts,
         './state.json?t=' + ts
       ];

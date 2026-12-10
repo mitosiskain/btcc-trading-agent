@@ -2,14 +2,15 @@ name: BTCC 24/7 Cloud Trading Scanner
 
 on:
   schedule:
-    # Runs automatically every 15 minutes 24/7 (stays live for 14 mins polling Telegram every 4s & scanning every 60s)
-    - cron: '*/15 * * * *'
+    # Off-peak 20-minute cadence (:02, :22, :42) avoids GitHub's :00/:15/:30 cron queue congestion,
+    # catches every 4h and daily (00:00 UTC) candle close 2 minutes after close, and cuts Actions load by >90%.
+    - cron: '2,22,42 * * * *'
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: 'Continuous live polling duration in minutes (0 = single scan, 14 = standard cycle, 60-350 = extended live session)'
+        description: 'Live Telegram polling window in minutes (0 = single scan, 1 = brisk standard cycle, 10-60 = extended chat session)'
         required: false
-        default: '14'
+        default: '1'
       timeframe:
         description: 'Chart timeframe (4h, 1d, 1w, 1M, 1h)'
         required: false
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,12 +44,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Configure Git for Live Cloud State Sync
+      - name: Configure Git for Zero-Pages-Build Live-State Sync
         run: |
           git config user.name "btcc-cloud-bot"
           git config user.email "btcc-cloud-bot@users.noreply.github.com"
 
-      - name: Run BTCC Cloud Scanner & Telegram Bot
+      - name: Run BTCC Cloud Scanner & Telegram Bot (Syncs to live-state branch — ZERO Pages Builds)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -60,26 +61,16 @@ jobs:
           MARGIN_PER_TRADE_USD: '5.0'
           DEFAULT_LEVERAGE: '5'
           COMPOUND_RISK_PCT: '2.0'
+          DAILY_DIGEST_ENABLED: 'true'
+          DAILY_DIGEST_HOUR_UTC: '13'
           INPUT_DURATION: ${{ github.event.inputs.duration_minutes }}
           INPUT_TIMEFRAME: ${{ github.event.inputs.timeframe }}
           INPUT_SUMMARY: ${{ github.event.inputs.send_summary }}
         run: |
-          DUR="${INPUT_DURATION:-14}"
+          DUR="${INPUT_DURATION:-1}"
           TF="${INPUT_TIMEFRAME:-4h}"
           SUMMARY_FLAG=""
           if [ "$INPUT_SUMMARY" = "true" ]; then
             SUMMARY_FLAG="--send-summary"
           fi
           python -u cloud_runner.py --timeframe "$TF" --duration-minutes "$DUR" --git-sync $SUMMARY_FLAG
-
-      - name: Persist Open Positions, Alert Cache & Phone Web GUI
-        if: always()
-        run: |
-          git add state/portfolio_state.json state/cloud_alert_cache.json state/carbon_v2_live_model.json docs/index.html docs/state.json btcc/index.html btcc/state.json index.html state.json 2>/dev/null || true
-          if ! git diff --staged --quiet; then
-            git commit -m "chore(state): update cloud portfolio & live phone web GUI [skip ci]"
-          fi
-          if [ "$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)" -gt 0 ]; then
-            git pull --rebase --autostash -X theirs origin main || git rebase --abort || true
-            git push origin HEAD:main || true
-          fi

@@ -390,6 +390,8 @@ let currentState = null;
 const isGithubPagesHost = window.location.hostname.endsWith('github.io') || window.location.protocol === 'file:';
 let isStaticCloud = isGithubPagesHost;
 let lastCloudFetchMs = 0;
+const GITHUB_LIVE_STATE_URL = 'https://raw.githubusercontent.com/mitosiskain/btcc-trading-agent/live-state/state.json';
+const GITHUB_LIVE_COMMIT_API = 'https://api.github.com/repos/mitosiskain/btcc-trading-agent/commits/live-state';
 const GITHUB_RAW_STATE_URL = 'https://raw.githubusercontent.com/mitosiskain/btcc-trading-agent/main/docs/state.json';
 
 function showCloudToast(msg) {
@@ -419,13 +421,28 @@ async function fetchState(force = false) {
     return;
   }
   const ts = Date.now();
+  let shaLiveUrl = null;
+  if (isGithubPagesHost && (force || lastCloudFetchMs === 0)) {
+    try {
+      const cRes = await fetch(GITHUB_LIVE_COMMIT_API, { cache: 'no-store' });
+      if (cRes.ok) {
+        const cData = await cRes.json();
+        if (cData && cData.sha) {
+          shaLiveUrl = `https://raw.githubusercontent.com/mitosiskain/btcc-trading-agent/${cData.sha}/state.json`;
+        }
+      }
+    } catch (e) {}
+  }
   const urls = isGithubPagesHost
     ? [
+        ...(shaLiveUrl ? [shaLiveUrl] : []),
+        GITHUB_LIVE_STATE_URL + '?t=' + ts,
         GITHUB_RAW_STATE_URL + '?t=' + ts,
         './state.json?t=' + ts
       ]
     : [
         '/api/state',
+        GITHUB_LIVE_STATE_URL + '?t=' + ts,
         GITHUB_RAW_STATE_URL + '?t=' + ts,
         './state.json?t=' + ts
       ];
