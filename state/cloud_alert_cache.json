@@ -35,15 +35,29 @@
     "kr_brk:ETHUSDT:4h:LONG:2026-12-19 08:00:00+00:00": 1797693772.6064007,
     "kr_brk:AVAXUSDT:4h:LONG:2026-12-19 08:00:00+00:00": 1797718694.4874754,
     "kr_brk:DOGEUSDT:4h:LONG:2026-12-22 20:00:00+00:00": 1797995243.631889,
-    "exit_manual-dogeusdt-1798021541_STOP_LOSS_HIT": 1798047203.6141477
+    "exit_manual-dogeusdt-1798021541_STOP_LOSS_HIT": 1798047203.6141477,
+    "kr_brk:BTCUSDT:4h:LONG:2026-12-25 08:00:00+00:00": 1798217447.2640302,
+    "kr_brk:ETHUSDT:4h:LONG:2026-12-25 08:00:00+00:00": 1798217449.0456948
   },
-  "pending_alert_slots": {},
+  "pending_alert_slots": {
+    "BTCUSDT": {
+      "side": "LONG",
+      "ts": 1798217467.0403452,
+      "tf": "4h"
+    },
+    "ETHUSDT": {
+      "side": "LONG",
+      "ts": 1798217467.0403452,
+      "tf": "4h"
+    }
+  },
   "alerted_bar_keys": [
     "kr_brk:AAPLUSDT:4h:LONG:2026-11-26 00:00:00+00:00",
     "kr_brk:AVAXUSDT:4h:LONG:2026-12-18 16:00:00+00:00",
     "kr_brk:AVAXUSDT:4h:LONG:2026-12-19 00:00:00+00:00",
     "kr_brk:AVAXUSDT:4h:LONG:2026-12-19 08:00:00+00:00",
     "kr_brk:AVAXUSDT:4h:SHORT:2026-11-14 12:00:00+00:00",
+    "kr_brk:BTCUSDT:4h:LONG:2026-12-25 08:00:00+00:00",
     "kr_brk:BTCUSDT:4h:SHORT:2026-11-13 00:00:00+00:00",
     "kr_brk:BTCUSDT:4h:SHORT:2026-11-14 12:00:00+00:00",
     "kr_brk:BTCUSDT:4h:SHORT:2026-11-18 12:00:00+00:00",
@@ -52,6 +66,7 @@
     "kr_brk:DOGEUSDT:4h:LONG:2026-12-22 20:00:00+00:00",
     "kr_brk:DOGEUSDT:5m:SHORT:2026-11-17 15:45:00+00:00",
     "kr_brk:ETHUSDT:4h:LONG:2026-12-19 08:00:00+00:00",
+    "kr_brk:ETHUSDT:4h:LONG:2026-12-25 08:00:00+00:00",
     "kr_brk:ETHUSDT:4h:SHORT:2026-11-14 12:00:00+00:00",
     "kr_brk:ETHUSDT:4h:SHORT:2026-11-14 20:00:00+00:00",
     "kr_brk:ETHUSDT:5m:SHORT:2026-11-17 15:40:00+00:00",
@@ -65,5 +80,5 @@
   "compound_risk_pct": 2.0,
   "sizing_equity_usd": null,
   "daily_digest_enabled": true,
-  "last_daily_digest_date": "2026-12-24"
+  "last_daily_digest_date": "2026-12-25"
 }
